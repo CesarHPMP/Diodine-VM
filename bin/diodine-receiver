@@ -70,6 +70,17 @@ class PolicyViolation(Exception):
     """Raised when the guest breaks the output contract. Always fatal."""
 
 
+class DeadlineExceeded(PolicyViolation):
+    """The wall clock ran out.
+
+    A type of its own so that main() classifies a timeout by what was raised,
+    never by the words in the message. Messages carry guest-chosen bytes -- an
+    illegal artifact name is echoed back verbatim -- so matching on the text let
+    a guest that named an artifact "deadline!" turn a framing violation (rc 3)
+    into "no guest output" (rc 4), which the launcher reports as a clean run.
+    """
+
+
 def log(msg):
     print(f"[receiver] {msg}", file=sys.stderr, flush=True)
 
@@ -93,7 +104,7 @@ class Deadline:
     def remaining(self):
         left = self.end - time.monotonic()
         if left <= 0:
-            raise PolicyViolation("wall-clock deadline exceeded")
+            raise DeadlineExceeded("wall-clock deadline exceeded")
         return left
 
 
@@ -198,9 +209,16 @@ def read_exact(chan, n, deadline):
 ARTIFACT_DIR = "artifacts"
 
 
-def receive(chan, outdir, limits, deadline):
+def receive(chan, outdir, limits, deadline, manifest):
+    """Append one record per completed artifact to `manifest`, in place.
+
+    In place, not returned, so the caller still holds every completed artifact
+    when this raises. A returned list is lost with the exception: main() then
+    saw an empty manifest on every aborted run -- MANIFEST.json listed nothing
+    while the completed artifacts sat in artifacts/ unrecorded, and a deadline
+    after real output was reported as "no guest output".
+    """
     total = 0
-    manifest = []
     artdir = os.path.join(outdir, ARTIFACT_DIR)
     os.makedirs(artdir, mode=0o700, exist_ok=True)
 
@@ -266,7 +284,7 @@ def receive(chan, outdir, limits, deadline):
         )
         log(f"received {name} ({written} bytes, sha256={digest.hexdigest()[:16]}...)")
 
-    return total, manifest
+    return total
 
 
 def main():
@@ -344,15 +362,21 @@ def main():
             chan = SocketChannel(conn)
             log("connection accepted")
 
-        total, manifest = receive(chan, args.outdir, limits, deadline)
+        total = receive(chan, args.outdir, limits, deadline, manifest)
         log(f"stream complete: {len(manifest)} artifact(s), {total} bytes")
-    except PolicyViolation as e:
-        if "deadline" in str(e) and not manifest:
+    except DeadlineExceeded as e:
+        # Decided by exception type alone. The "no artifact completed" test is
+        # unchanged: a guest that sends a header and then stalls is still rc 4,
+        # as pinned in tests/adversarial/frames.
+        if not manifest:
             log("no guest output before the deadline")
             rc = 4
         else:
             log(f"POLICY VIOLATION: {e}")
             rc = 3
+    except PolicyViolation as e:
+        log(f"POLICY VIOLATION: {e}")
+        rc = 3
     except socket.timeout:
         log("no guest connected before the deadline")
         rc = 4
@@ -372,6 +396,7 @@ def main():
             except OSError:
                 pass
 
+        total = sum(a["bytes"] for a in manifest)
         report = {
             "artifacts": manifest,
             "total_bytes": total,

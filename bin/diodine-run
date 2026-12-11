@@ -808,10 +808,18 @@ if [ -n "$QUAR_BYTES" ]; then
     fi
 fi
 
-# 0 = nominal, 3 = the receiver enforced a cap (the boundary did its job and
-# the caller should know), other = receiver malfunction.
+# 0 = nominal (including 4: the guest never produced output, which a payload may
+# legitimately do), 3 = the receiver enforced a cap (the boundary did its job and
+# the caller should know), 5 = receiver malfunction.
+#
+# A malfunction used to fall through to exit 0 alongside the nominal cases, so a
+# run whose receiver crashed or could not write MANIFEST.json (rc 5, 6, 130)
+# looked exactly like a clean one to every caller -- the reassuring-by-default
+# failure this project keeps finding. It now has a status of its own, and the
+# receiver's own code is in the log line above.
 case $RRC in
     0|4) exit 0 ;;
     3)   exit 3 ;;
-    *)   exit 0 ;;
+    *)   say "RECEIVER MALFUNCTION: exit $RRC; this run's export record is not trustworthy"
+         exit 5 ;;
 esac

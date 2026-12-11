@@ -24,6 +24,7 @@ test is followed by a second, well-formed sender on the same stream. That is a
 real confound; here there is exactly one writer and it is this file.
 """
 
+import json
 import os
 import shutil
 import struct
@@ -61,8 +62,12 @@ def valid(name, n=16):
 
 class Case:
     def __init__(self, cid, stmt, data, expect_rc, expect_err=None,
-                 note=None, timeout=10, files=None, hold=False, caps=None):
+                 note=None, timeout=10, files=None, hold=False, caps=None,
+                 manifest=None):
         self.cid, self.stmt, self.data = cid, stmt, data
+        # manifest: artifact names MANIFEST.json must list. The record has to
+        # agree with the disk on an ABORTED run too, not only a clean one.
+        self.manifest = manifest
         self.expect_rc, self.expect_err = expect_rc, expect_err
         self.note, self.timeout, self.files = note, timeout, files
         # hold: keep the write end OPEN after writing. Closing it signals EOF,
@@ -141,6 +146,15 @@ def run_case(c):
         landed = sorted(os.listdir(artdir)) if os.path.isdir(artdir) else []
         if c.files is not None and landed != sorted(c.files):
             return False, f"artifacts on disk {landed}, wanted {sorted(c.files)}"
+        if c.manifest is not None:
+            try:
+                with open(os.path.join(outdir, "MANIFEST.json")) as fh:
+                    listed = sorted(a["name"] for a in json.load(fh)["artifacts"])
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                return False, f"MANIFEST.json unreadable: {e}"
+            if listed != sorted(c.manifest):
+                return False, (f"MANIFEST.json lists {listed}, "
+                               f"wanted {sorted(c.manifest)}")
         return True, ""
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -217,6 +231,29 @@ def build():
                        (b"-lead", "leading-dash")]:
         A(Case(f"name/illegal-{label}", "AUD-002",
                frame(bad, b"AAAA"), RC_VIOLATION, "illegal artifact name"))
+
+    # Exit classification must not depend on message text the guest controls.
+    # Both of these used to report rc 4 "no guest output" -- which diodine-run
+    # turns into exit 0 -- because the receiver matched "deadline" in the error
+    # message, and both messages echo a guest-chosen name.
+    A(Case("classify/illegal-name-says-deadline", "OUT-003",
+           frame(b"deadline!", b"AAAA"), RC_VIOLATION, "illegal artifact name"))
+    A(Case("classify/truncated-artifact-named-deadline", "RES-006",
+           frame("deadline.bin", b"", size=65536 + 10) + b"E" * 65536,
+           RC_VIOLATION, "truncated at", files=[],
+           caps={"artifact": 1 << 20, "total": 1 << 20}))
+    # A real deadline AFTER a completed artifact is a violation, not "no guest
+    # output" -- and the completed artifact must be in the manifest, since it
+    # stays on disk.
+    A(Case("classify/deadline-after-complete-artifact", "RES-005",
+           valid("a.txt") + frame("stall.bin", b"", size=MAX_ARTIFACT),
+           RC_VIOLATION, "wall-clock deadline", timeout=3, hold=True,
+           files=["a.txt"], manifest=["a.txt"]))
+    # An aborted run's manifest must list what completed before the abort.
+    A(Case("manifest/lists-completed-on-abort", "AUD-002",
+           valid("a.txt") + valid("b.txt") + frame("c.txt", b"AAAA", magic=b"XXXX"),
+           RC_VIOLATION, "bad frame magic", files=["a.txt", "b.txt"],
+           manifest=["a.txt", "b.txt"]))
 
     A(Case("count/over-max-files", "RES-006",
            b"".join(valid(f"g{i}.txt") for i in range(MAX_FILES + 1)),
